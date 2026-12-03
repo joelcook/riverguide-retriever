@@ -6,6 +6,7 @@ After=network-online.target
 Type=simple
 WorkingDirectory=%h/Projects/riverguide-retriever
 Environment=RETRIEVER_DEVICE=cuda
+EnvironmentFile=%h/.config/riverguide/retriever-auth.env
 ExecStart=%h/Projects/riverguide-retriever/.venv/bin/python retriever_service.py
 Restart=always
 RestartSec=5

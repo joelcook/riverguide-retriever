@@ -26,13 +26,15 @@ import threading
 import time
 
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")  # less fragmentation in a tight GPU
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
+from transport import LocalHTTPServer, local_request, read_token, authorized
 from pathlib import Path
 
 import numpy as np
 import torch
 from sentence_transformers import SentenceTransformer
 
+from index_publish import index_lock
 from common import QUERY_INSTRUCT, ROOT
 
 INDEX = ROOT / "index"
@@ -43,17 +45,6 @@ MAX_QUERY_CHARS = 2000
 MAX_BODY_BYTES = 16_000
 MAX_CONCURRENT_REQUESTS = 8
 SOCKET_TIMEOUT_SECS = 10
-
-
-def _is_loopback_host(header_value: str | None) -> bool:
-    raw = (header_value or "").strip().lower()
-    if not raw:
-        return True
-    if raw.startswith("[") and "]" in raw:
-        host = raw[: raw.index("]") + 1]
-    else:
-        host = raw.split(":", 1)[0]
-    return host in {"127.0.0.1", "localhost", "[::1]"}
 
 
 def _parse_content_length(header_value: str | None) -> int:
@@ -73,6 +64,10 @@ class Index:
         self.load()
 
     def load(self) -> None:
+        with index_lock(INDEX):
+            self._load_index()
+
+    def _load_index(self) -> None:
         meta = json.loads((INDEX / "meta.json").read_text())
         if meta["built"] == self.stamp:
             return
@@ -119,6 +114,7 @@ def main() -> int:
                         help="a trained reranker; 'none' for none")
     parser.add_argument("--plain-port", type=int, help="also serve without the reranker on this port")
     args = parser.parse_args()
+    token = read_token("RIVERGUIDE_RETRIEVER_TOKEN")
     torch.set_num_threads(args.threads)
     if args.device == "cuda":
         model = SentenceTransformer(args.model, device="cuda", model_kwargs={"dtype": torch.bfloat16})
@@ -159,7 +155,7 @@ def main() -> int:
             self.wfile.write(data)
 
         def do_GET(self) -> None:  # noqa: N802
-            if not _is_loopback_host(self.headers.get("host")):
+            if not local_request(self.headers):
                 return self._send(403, {"error": "Forbidden host."})
             if self.path != "/health":
                 return self._send(404, {"error": "Not found."})
@@ -167,8 +163,10 @@ def main() -> int:
 
         def do_POST(self) -> None:  # noqa: N802
             started = time.perf_counter()
-            if not _is_loopback_host(self.headers.get("host")):
+            if not local_request(self.headers):
                 return self._send(403, {"error": "Forbidden host."})
+            if not authorized(self.headers, token):
+                return self._send(401, {"error": "Authentication required."})
             if self.path != "/search":
                 return self._send(404, {"error": "Not found."})
             content_type = (self.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
@@ -228,8 +226,8 @@ def main() -> int:
     print(f"retriever on 127.0.0.1:{args.port} ({args.model}, {args.device}, reranker {args.rerank if reranker else 'none'})", flush=True)
     if args.plain_port:
         print(f"without the reranker on 127.0.0.1:{args.plain_port}", flush=True)
-        threading.Thread(target=ThreadingHTTPServer(("127.0.0.1", args.plain_port), Plain).serve_forever, daemon=True).start()
-    ThreadingHTTPServer(("127.0.0.1", args.port), Handler).serve_forever()
+        threading.Thread(target=LocalHTTPServer(("127.0.0.1", args.plain_port), Plain).serve_forever, daemon=True).start()
+    LocalHTTPServer(("127.0.0.1", args.port), Handler).serve_forever()
     return 0
 
 

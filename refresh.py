@@ -20,8 +20,9 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
-import shutil
 import subprocess
+import shutil
+import tempfile
 import time
 from pathlib import Path
 
@@ -29,6 +30,7 @@ import numpy as np
 import torch
 from sentence_transformers import SentenceTransformer
 
+from index_publish import publish
 from common import DATA, QUERY_INSTRUCT, RIVERGUIDE, ROOT, build_docs
 from evaluate import DEPTH, grade, load_tests
 from riverguide.corpus import load_pages, read_checked
@@ -94,22 +96,18 @@ def refresh(model: SentenceTransformer, model_path: str) -> tuple[SearchIndex, l
         "chunks": len(docs),
         "pages_new_since_training": None if trained_urls is None else len({p.url for p in index.pages} - trained_urls),
     }
-    new, old = INDEX.with_name("index.new"), INDEX.with_name("index.old")
-    shutil.rmtree(new, ignore_errors=True)
-    new.mkdir()
-    with open(new / "docs.jsonl", "w", encoding="utf-8") as fh:
-        for d in docs:
-            fh.write(json.dumps(d) + "\n")
-    np.save(new / "emb.npy", emb)
-    with open(new / "results.jsonl", "w", encoding="utf-8") as fh:
-        for cid in range(len(docs)):
-            fh.write(json.dumps(index._result(cid)) + "\n")
-    (new / "meta.json").write_text(json.dumps(meta, indent=2))
-    shutil.rmtree(old, ignore_errors=True)
-    if INDEX.exists():
-        INDEX.rename(old)
-    new.rename(INDEX)
-    shutil.rmtree(old, ignore_errors=True)
+    with tempfile.TemporaryDirectory(dir=INDEX.parent, prefix="index.build-") as temporary:
+        new = Path(temporary) / "index"
+        new.mkdir()
+        with open(new / "docs.jsonl", "w", encoding="utf-8") as fh:
+            for d in docs:
+                fh.write(json.dumps(d) + "\n")
+        np.save(new / "emb.npy", emb)
+        with open(new / "results.jsonl", "w", encoding="utf-8") as fh:
+            for cid in range(len(docs)):
+                fh.write(json.dumps(index._result(cid)) + "\n")
+        (new / "meta.json").write_text(json.dumps(meta, indent=2))
+        publish(new, INDEX)
     return index, docs, emb, meta
 
 

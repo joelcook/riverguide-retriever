@@ -14,7 +14,8 @@ import json
 import threading
 import urllib.error
 import urllib.request
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
+from transport import LocalHTTPServer, local_request, read_token, authorized
 
 import torch
 from sentence_transformers import SentenceTransformer
@@ -27,6 +28,7 @@ def main() -> int:
     parser.add_argument("--model", required=True)
     parser.add_argument("--port", type=int, default=11435)
     args = parser.parse_args()
+    token = read_token("RIVERGUIDE_EVAL_PROXY_TOKEN")
     model = SentenceTransformer(args.model, device="cuda", model_kwargs={"dtype": torch.bfloat16})
     model.max_seq_length = 512
     lock = threading.Lock()
@@ -53,13 +55,26 @@ def main() -> int:
                 self._send(exc.code, exc.read())
 
         def do_GET(self) -> None:  # noqa: N802
+            if not local_request(self.headers) or not authorized(self.headers, token) or self.path not in {"/api/tags", "/api/version"}:
+                return self._send(403, b"{}")
             self._proxy("GET")
 
         def do_POST(self) -> None:  # noqa: N802
+            if not local_request(self.headers) or not authorized(self.headers, token) or self.path not in {"/api/embed", "/api/chat", "/api/generate", "/api/show"}:
+                return self._send(403, b"{}")
+            length = self.headers.get("content-length", "")
+            if not length.isascii() or not length.isdecimal() or len(length) > 7 or not 0 < int(length) <= 256_000:
+                return self._send(413, b"{}")
             if self.path != "/api/embed":
                 return self._proxy("POST")
-            request = json.loads(self._body())
-            texts = request["input"] if isinstance(request["input"], list) else [request["input"]]
+            try:
+                request = json.loads(self._body())
+                value = request.get("input") if isinstance(request, dict) else None
+                texts = value if isinstance(value, list) else [value]
+                if not 0 < len(texts) <= 64 or any(not isinstance(t, str) or len(t) > 8000 for t in texts):
+                    raise ValueError
+            except (ValueError, RecursionError):
+                return self._send(400, b"{}")
             with lock:
                 vectors = model.encode(texts, batch_size=16, normalize_embeddings=True).tolist()
                 torch.cuda.empty_cache()  # hand spare memory back: Ollama's Qwen must fit beside this
@@ -69,7 +84,7 @@ def main() -> int:
             pass
 
     print(f"serving {args.model} on 127.0.0.1:{args.port}", flush=True)
-    ThreadingHTTPServer(("127.0.0.1", args.port), Handler).serve_forever()
+    LocalHTTPServer(("127.0.0.1", args.port), Handler).serve_forever()
     return 0
 
 
