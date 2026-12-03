@@ -8,10 +8,19 @@ process's model). Prompt format from the model card.
 """
 from __future__ import annotations
 
+import re
 import time
 
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
+
+_SPECIAL_TOK_RE = re.compile(r"<\|[^|>]+\|>")
+MAX_RERANK_QUERY_CHARS = 512
+
+
+def _clean_rerank_text(text: str, *, max_chars: int | None = None) -> str:
+    cleaned = _SPECIAL_TOK_RE.sub(" ", str(text or ""))
+    return cleaned[:max_chars] if max_chars is not None else cleaned
 
 MODEL = "Qwen/Qwen3-Reranker-0.6B"
 INSTRUCT = "Given a college student's search query, judge whether this College web page passage answers it"
@@ -40,8 +49,11 @@ class Judge:
         room = self.max_length - len(self.prefix) - len(self.suffix)
         for s in range(0, len(order), batch):
             idx = order[s : s + batch]
-            texts = [f"<Instruct>: {INSTRUCT}\n<Query>: {pairs[i][0]}\n<Document>: {pairs[i][1]}" for i in idx]
-            enc = self.tok(texts, add_special_tokens=False, truncation=True, max_length=room)
+            texts = [
+                f"<Instruct>: {INSTRUCT}\n<Query>: {_clean_rerank_text(pairs[i][0], max_chars=MAX_RERANK_QUERY_CHARS)}\n<Document>: {_clean_rerank_text(pairs[i][1])}"
+                for i in idx
+            ]
+            enc = self.tok(texts, add_special_tokens=False, truncation=True, max_length=room, split_special_tokens=True)
             ids = [self.prefix + x + self.suffix for x in enc["input_ids"]]
             enc = self.tok.pad({"input_ids": ids}, padding=True, return_tensors="pt").to(self.device)
             for attempt in range(20):  # the canary may load Qwen mid-run; wait for the GPU, don't die

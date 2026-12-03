@@ -40,6 +40,28 @@ RERANK_DEPTH = 20  # pages the reranker re-sorts, as it was trained and tested (
 RERANK_BATCH = int(os.environ.get("RERANK_BATCH", 5))
 MAX_RESULTS = 10
 MAX_QUERY_CHARS = 2000
+MAX_BODY_BYTES = 16_000
+MAX_CONCURRENT_REQUESTS = 8
+SOCKET_TIMEOUT_SECS = 10
+
+
+def _is_loopback_host(header_value: str | None) -> bool:
+    raw = (header_value or "").strip().lower()
+    if not raw:
+        return True
+    if raw.startswith("[") and "]" in raw:
+        host = raw[: raw.index("]") + 1]
+    else:
+        host = raw.split(":", 1)[0]
+    return host in {"127.0.0.1", "localhost", "[::1]"}
+
+
+def _parse_content_length(header_value: str | None) -> int:
+    try:
+        length = int((header_value or "").strip())
+    except ValueError:
+        return -1
+    return length
 
 
 class Index:
@@ -54,11 +76,13 @@ class Index:
         meta = json.loads((INDEX / "meta.json").read_text())
         if meta["built"] == self.stamp:
             return
-        emb = np.load(INDEX / "emb.npy")
-        docs = [json.loads(line) for line in open(INDEX / "docs.jsonl", encoding="utf-8")]
+        emb = np.load(INDEX / "emb.npy", allow_pickle=False)
+        with open(INDEX / "docs.jsonl", encoding="utf-8") as docs_fh:
+            docs = [json.loads(line) for line in docs_fh]
         pages = np.array([d["page"] for d in docs])
         texts = [d["text"] for d in docs]  # what the reranker reads, as it trained on
-        results = [json.loads(line) for line in open(INDEX / "results.jsonl", encoding="utf-8")]
+        with open(INDEX / "results.jsonl", encoding="utf-8") as results_fh:
+            results = [json.loads(line) for line in results_fh]
         assert len(emb) == len(pages) == len(results), "index/ is inconsistent"
         with self.lock:
             self.meta, self.emb, self.pages, self.texts, self.results, self.stamp = meta, emb, pages, texts, results, meta["built"]
@@ -102,6 +126,7 @@ def main() -> int:
         model = SentenceTransformer(args.model, device="cpu")
     model.max_seq_length = 256
     encode_lock = threading.Lock()
+    inflight_sem = threading.BoundedSemaphore(MAX_CONCURRENT_REQUESTS)
     index = Index()
     reranker = rerank_lock = None
     if args.rerank and args.rerank != "none":
@@ -121,50 +146,78 @@ def main() -> int:
 
     class Handler(BaseHTTPRequestHandler):
         reranks = reranker is not None
+        timeout = SOCKET_TIMEOUT_SECS
 
         def _send(self, status: int, body: dict) -> None:
             data = json.dumps(body).encode()
             self.send_response(status)
             self.send_header("content-type", "application/json")
             self.send_header("content-length", str(len(data)))
+            self.send_header("x-content-type-options", "nosniff")
+            self.send_header("cache-control", "no-store")
             self.end_headers()
             self.wfile.write(data)
 
         def do_GET(self) -> None:  # noqa: N802
+            if not _is_loopback_host(self.headers.get("host")):
+                return self._send(403, {"error": "Forbidden host."})
             if self.path != "/health":
                 return self._send(404, {"error": "Not found."})
             self._send(200, {"built": index.meta["built"], "checked": index.meta["corpus_checked"], "chunks": len(index.results)})
 
         def do_POST(self) -> None:  # noqa: N802
             started = time.perf_counter()
+            if not _is_loopback_host(self.headers.get("host")):
+                return self._send(403, {"error": "Forbidden host."})
             if self.path != "/search":
                 return self._send(404, {"error": "Not found."})
+            content_type = (self.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+            if content_type != "application/json":
+                return self._send(415, {"error": "Content-Type must be application/json."})
+            length = _parse_content_length(self.headers.get("content-length"))
+            if length <= 0:
+                return self._send(400, {"error": "Invalid Content-Length."})
+            if length > MAX_BODY_BYTES:
+                return self._send(413, {"error": "Request body too large."})
+            if not inflight_sem.acquire(blocking=False):
+                return self._send(503, {"error": "Retriever busy; try again."})
             try:
-                body = json.loads(self.rfile.read(min(int(self.headers.get("content-length") or 0), 16_000)))
-                query = str(body["query"]).strip()[:MAX_QUERY_CHARS]
-                limit = max(1, min(int(body.get("limit") or 8), MAX_RESULTS))
-            except (ValueError, KeyError, TypeError):
-                return self._send(400, {"error": "Send {\"query\": \"...\", \"limit\": 8}."})
-            if not query:
-                return self._send(400, {"error": "Empty query."})
-            with encode_lock:
-                q = model.encode(QUERY_INSTRUCT + query, normalize_embeddings=True).astype(np.float32)
-
-            def rerank(texts: list[str]) -> list[float] | None:
-                # Five at a time: beside Qwen the card has under 2 GB to spare, and twenty at once
-                # outgrew it. Out of memory anyway, the search keeps the model's own order.
-                with rerank_lock:
+                try:
+                    raw = self.rfile.read(length)
+                    body = json.loads(raw)
+                    if not isinstance(body, dict):
+                        raise TypeError("body must be JSON object")
+                    query = str(body["query"]).strip()[:MAX_QUERY_CHARS]
+                    limit = max(1, min(int(body.get("limit") or 8), MAX_RESULTS))
+                except (ValueError, KeyError, TypeError):
+                    return self._send(400, {"error": "Send {\"query\": \"...\", \"limit\": 8}."})
+                if not query:
+                    return self._send(400, {"error": "Empty query."})
+                with encode_lock:
                     try:
-                        return reranker.score([(query, t) for t in texts], batch=RERANK_BATCH, wait=False)
+                        q = model.encode(QUERY_INSTRUCT + query, normalize_embeddings=True).astype(np.float32)
                     except torch.OutOfMemoryError:
                         torch.cuda.empty_cache()
-                        print(json.dumps({"event": "rerank_out_of_memory"}), flush=True)
-                        return None
+                        print(json.dumps({"event": "encode_out_of_memory"}), flush=True)
+                        return self._send(503, {"error": "GPU temporarily busy."})
 
-            out = index.search(q, limit, rerank if self.reranks else None)
-            self._send(200, out)
-            print(json.dumps({"event": "search", "ms": round((time.perf_counter() - started) * 1000, 1),
-                              "results": len(out["results"]), "reranked": self.reranks}), flush=True)
+                def rerank(texts: list[str]) -> list[float] | None:
+                    # Five at a time: beside Qwen the card has under 2 GB to spare, and twenty at once
+                    # outgrew it. Out of memory anyway, the search keeps the model's own order.
+                    with rerank_lock:
+                        try:
+                            return reranker.score([(query, t) for t in texts], batch=RERANK_BATCH, wait=False)
+                        except torch.OutOfMemoryError:
+                            torch.cuda.empty_cache()
+                            print(json.dumps({"event": "rerank_out_of_memory"}), flush=True)
+                            return None
+
+                out = index.search(q, limit, rerank if self.reranks else None)
+                self._send(200, out)
+                print(json.dumps({"event": "search", "ms": round((time.perf_counter() - started) * 1000, 1),
+                                  "results": len(out["results"]), "reranked": self.reranks}), flush=True)
+            finally:
+                inflight_sem.release()
 
         def log_message(self, *a) -> None:
             pass
